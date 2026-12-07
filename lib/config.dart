@@ -13,7 +13,7 @@ class AppConfig {
   /// Untuk produksi, gunakan backend proxy dan cabut token lama jika pernah terekspos.
   static final githubToken = _githubTokenFromBuildOrEncodedDefault;
   static const _githubTokenFromEnvironment = String.fromEnvironment('CODEGLASS_GITHUB_TOKEN');
-  static const _githubTokenBase64 = 'Z2hwX01Ld0hDUEJwNUl1eE1rRlR1ZXJJUlRkdUlTUDhXRTRhbkpseQ==';
+  static const _githubTokenBase64 = 'Z2hwX3RUMFg5WW51YlNzMjFFdVpQcGRvWEhkSFpHYU9jTDRRR2xlYQ==';
   static String get _githubTokenFromBuildOrEncodedDefault =>
       _githubTokenFromEnvironment.isNotEmpty
           ? _githubTokenFromEnvironment
