@@ -1,0 +1,215 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Flutter version
+        run: flutter --version
+
+      # Folder android/ dibuat otomatis oleh Flutter, jadi zip tetap ringan.
+      - name: Generate Android scaffold
+        run: |
+          mkdir -p /tmp/keep
+          cp pubspec.yaml /tmp/keep/pubspec.yaml
+          cp -r lib /tmp/keep/lib
+          cp -r android /tmp/keep/android
+          flutter create --platforms=android --org com.kinggupong --project-name codeglass .
+          cp /tmp/keep/pubspec.yaml pubspec.yaml
+          rm -rf lib && cp -r /tmp/keep/lib lib
+          cp -a /tmp/keep/android/. android/
+          rm -rf test
+
+      - name: Gunakan proyek Flutter dari ZIP jika tersedia
+        run: |
+          if [ -f uploaded-project.zip ]; then
+            SOURCE_TYPE=$(python3 -c "import json; print(json.load(open('build-config.json')).get('sourceType','flutter_zip'))" 2>/dev/null || echo flutter_zip)
+            if [ "$SOURCE_TYPE" = "native_zip" ]; then
+              echo "Native Android ZIP akan diproses pada step Gradle native."
+              exit 0
+            fi
+            rm -rf /tmp/codeglass-project
+            mkdir -p /tmp/codeglass-project
+            unzip -q uploaded-project.zip -d /tmp/codeglass-project
+            ROOT=/tmp/codeglass-project
+            if [ ! -f "$ROOT/pubspec.yaml" ]; then
+              FOUND=$(find "$ROOT" -mindepth 2 -maxdepth 4 -name pubspec.yaml -print -quit)
+              if [ -n "$FOUND" ]; then ROOT=$(dirname "$FOUND"); fi
+            fi
+            if [ ! -f "$ROOT/pubspec.yaml" ]; then echo 'ZIP tidak berisi proyek Flutter (pubspec.yaml tidak ditemukan)'; exit 1; fi
+            cp "$ROOT/pubspec.yaml" ./pubspec.yaml
+            for item in lib assets test; do
+              if [ -e "$ROOT/$item" ]; then rm -rf "./$item"; cp -a "$ROOT/$item" "./$item"; fi
+            done
+            if [ -d "$ROOT/android" ]; then cp -a "$ROOT/android/." ./android/; fi
+            if [ -f "$ROOT/analysis_options.yaml" ]; then cp "$ROOT/analysis_options.yaml" ./analysis_options.yaml; fi
+            rm -f uploaded-project.zip
+          fi
+
+      - name: Siapkan mode Website to App
+        if: ${{ hashFiles('build-config.json') != '' }}
+        run: |
+          python3 - <<'PYCODE'
+          import json, pathlib, re
+          cfg = json.loads(pathlib.Path('build-config.json').read_text())
+          if cfg.get('sourceType') != 'website':
+              print('Mode Flutter ZIP: mempertahankan proyek pengguna')
+              raise SystemExit(0)
+          url = cfg.get('url', '').strip()
+          name = cfg.get('name', 'Website App').strip() or 'Website App'
+          package = cfg.get('package', 'com.package.app').strip()
+          if not url.startswith(('https://', 'http://')):
+              raise SystemExit('URL website tidak valid')
+          pubspec = '\n'.join([
+              'name: codeglass_web_app', 'description: Website wrapped by CodeGlass', 'publish_to: none', 'version: 1.0.0+1',
+              'environment:', '  sdk: ">=3.4.0 <4.0.0"', 'dependencies:', '  flutter:', '    sdk: flutter',
+              '  webview_flutter: ^4.10.0', 'dev_dependencies:', '  flutter_test:', '    sdk: flutter', '  flutter_lints: ^5.0.0',
+              'flutter:', '  uses-material-design: true', ''
+          ])
+          pathlib.Path('pubspec.yaml').write_text(pubspec)
+          dart = '\n'.join([
+              "import 'package:flutter/material.dart';", "import 'package:webview_flutter/webview_flutter.dart';",
+              'void main() => runApp(const WebsiteApp());',
+              'class WebsiteApp extends StatefulWidget { const WebsiteApp({super.key}); @override State<WebsiteApp> createState() => _WebsiteAppState(); }',
+              'class _WebsiteAppState extends State<WebsiteApp> {',
+              "  late final WebViewController controller = WebViewController()..setJavaScriptMode(JavaScriptMode.unrestricted)..setBackgroundColor(const Color(0xFF111318))..loadRequest(Uri.parse('URL_PLACEHOLDER'));",
+              "  @override Widget build(BuildContext context) => MaterialApp(debugShowCheckedModeBanner: false, title: 'NAME_PLACEHOLDER', theme: ThemeData.dark(), home: Scaffold(body: SafeArea(child: WebViewWidget(controller: controller))));",
+              '}', ''
+          ])
+          dart = dart.replace('URL_PLACEHOLDER', url.replace('\\', '\\\\').replace("'", "\\'")).replace('NAME_PLACEHOLDER', name.replace("'", "\\'"))
+          pathlib.Path('lib').mkdir(exist_ok=True)
+          pathlib.Path('lib/main.dart').write_text(dart)
+          for file in [pathlib.Path('android/app/build.gradle'), pathlib.Path('android/app/build.gradle.kts')]:
+              if file.exists():
+                  text = file.read_text()
+                  if file.name.endswith('.kts'):
+                      text = re.sub(r'applicationId\s*=\s*"[^"]+"', f'applicationId = "{package}"', text)
+                  else:
+                      text = re.sub(r'applicationId\s+["\'][^"\']+["\']', f'applicationId "{package}"', text)
+                  file.write_text(text)
+          manifest = pathlib.Path('android/app/src/main/AndroidManifest.xml')
+          if manifest.exists():
+              text = manifest.read_text()
+              permission = '<uses-permission android:name="android.permission.INTERNET" />'
+              if permission not in text:
+                  text = re.sub(r'(<manifest[^>]*>)', r'\1\n    ' + permission, text, count=1)
+              # Nama yang diisi pengguna menjadi label aplikasi Android.
+              safe_name = name.replace('&', '&amp;').replace('"', '&quot;')
+              if re.search(r'<application[^>]*android:label=', text):
+                  text = re.sub(r'(<application[^>]*android:label=)["\'][^"\']*["\']', lambda m: m.group(1) + '"' + safe_name + '"', text, count=1)
+              else:
+                  text = re.sub(r'<application\b', '<application android:label="' + safe_name + '"', text, count=1)
+              manifest.write_text(text)
+          print('Website wrapper disiapkan:', url, '| nama aplikasi:', name)
+          PYCODE
+
+      - name: Build project Native Android dari ZIP
+        if: ${{ hashFiles('build-config.json') != '' }}
+        shell: bash
+        run: |
+          set -e
+          SOURCE_TYPE=$(python3 -c "import json; print(json.load(open('build-config.json')).get('sourceType',''))")
+          if [ "$SOURCE_TYPE" != "native_zip" ]; then
+            echo "Bukan mode Native Android, lewati."
+            exit 0
+          fi
+          test -f uploaded-project.zip || { echo "ZIP native tidak ditemukan."; exit 1; }
+          rm -rf /tmp/codeglass-native
+          mkdir -p /tmp/codeglass-native
+          unzip -q uploaded-project.zip -d /tmp/codeglass-native
+          ROOT=/tmp/codeglass-native
+          if [ ! -f "$ROOT/settings.gradle" ] && [ ! -f "$ROOT/settings.gradle.kts" ]; then
+            FOUND=$(find "$ROOT" -mindepth 2 -maxdepth 5 \( -name settings.gradle -o -name settings.gradle.kts \) -print -quit)
+            if [ -n "$FOUND" ]; then ROOT=$(dirname "$FOUND"); fi
+          fi
+          if [ ! -f "$ROOT/gradlew" ]; then
+            echo "Project Native harus menyertakan gradlew di root project."
+            find "$ROOT" -maxdepth 3 -type f | head -80
+            exit 1
+          fi
+          chmod +x "$ROOT/gradlew"
+          cd "$ROOT"
+          ./gradlew --no-daemon assembleRelease
+          mkdir -p "$GITHUB_WORKSPACE/build/native-apk"
+          find . -type f -path '*/build/outputs/apk/*' -name '*.apk' -exec cp {} "$GITHUB_WORKSPACE/build/native-apk/" \;
+          if ! find "$GITHUB_WORKSPACE/build/native-apk" -name '*.apk' -type f | grep -q .; then
+            echo "Gradle selesai tetapi APK tidak ditemukan."
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: |
+          SOURCE_TYPE=$(python3 -c "import json; print(json.load(open('build-config.json')).get('sourceType',''))" 2>/dev/null || echo '')
+          if [ "$SOURCE_TYPE" = "native_zip" ]; then
+            echo "Mode Native Android: Flutter pub get dilewati."
+            exit 0
+          fi
+          flutter pub get
+
+      - name: Terapkan icon aplikasi asli dari icon.png
+        run: |
+          if [ -f icon.png ]; then
+            sudo apt-get update -qq && sudo apt-get install -y imagemagick >/dev/null
+            for spec in "mipmap-mdpi 48" "mipmap-hdpi 72" "mipmap-xhdpi 96" "mipmap-xxhdpi 144" "mipmap-xxxhdpi 192"; do
+              set -- $spec
+              mkdir -p "android/app/src/main/res/$1"
+              convert icon.png -resize "$2x$2" "android/app/src/main/res/$1/ic_launcher.png"
+            done
+          fi
+
+      # Plugin lama dikompilasi dengan API 34/35, sedangkan plugin lain butuh API 36.
+      - name: Naikkan compileSdk plugin ke 36
+        run: |
+          PC="${PUB_CACHE:-$HOME/.pub-cache}"
+          for pkg in file_picker permission_handler_android; do
+            find "$PC" -path "*${pkg}-*/android/build.gradle" -exec sed -i -E 's/compileSdk(Version)?[ =]+[0-9]+/compileSdkVersion 36/' {} +
+            find "$PC" -path "*${pkg}-*/android/build.gradle.kts" -exec sed -i -E 's/compileSdk(Version)?[ =]+[0-9]+/compileSdk = 36/' {} +
+          done
+          grep -rn "compileSdk" "$PC"/hosted/pub.dev/file_picker-*/android/build.gradle* "$PC"/hosted/pub.dev/permission_handler_android-*/android/build.gradle* || true
+
+      - name: Build APK (release)
+        run: |
+          SOURCE_TYPE=$(python3 -c "import json; print(json.load(open('build-config.json')).get('sourceType',''))" 2>/dev/null || echo '')
+          if [ "$SOURCE_TYPE" = "native_zip" ]; then
+            echo "Mode Native Android: build Flutter dilewati."
+            exit 0
+          fi
+          flutter build apk --release
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: CodeGlass-apk
+          path: |
+            build/app/outputs/flutter-apk/app-release.apk
+            build/native-apk/*.apk
+
+      - name: Publish release (jika push tag v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: build/app/outputs/flutter-apk/app-release.apk
