@@ -6,7 +6,7 @@ class AppConfig {
   static const baseUrl = String.fromEnvironment('ENRAI_BASE_URL', defaultValue: 'https://enrai.web.id/v1');
   static const apiKey = String.fromEnvironment(
     'ENRAI_API_KEY',
-    defaultValue: 'sk-enrai-',
+    defaultValue: 'sk-enrai-m86e7J5bA3eUsxCCAmBkBPNq5hZX8XdDpmzcHqWx',
   );
 
   /// Base64 hanya obfuscation, bukan enkripsi. Token di APK tetap dapat diekstrak.
